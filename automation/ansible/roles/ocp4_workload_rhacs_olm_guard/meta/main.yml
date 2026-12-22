@@ -1,0 +1,10 @@
+---
+galaxy_info:
+  author: Michael Foster
+  description: >-
+    Keep RHACS operator 5.0.2 from tainting Central when OpenShift has no
+    OLMConfig role-aggregation switch.
+  license: Apache-2.0
+  min_ansible_version: "2.14"
+  standalone: true
+dependencies: []

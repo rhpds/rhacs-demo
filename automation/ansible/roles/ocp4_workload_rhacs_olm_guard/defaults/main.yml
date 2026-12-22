@@ -1,0 +1,8 @@
+---
+ocp4_workload_rhacs_olm_guard_namespace: "{{ ocp4_workload_rhacs_install_operator_namespace | default('rhacs-operator') }}"
+ocp4_workload_rhacs_olm_guard_channel: "{{ ocp4_workload_rhacs_install_operator_channel | default('rhacs-5.0') }}"
+ocp4_workload_rhacs_olm_guard_operator_name: rhacs-operator
+ocp4_workload_rhacs_olm_guard_deployment_name: rhacs-operator-controller-manager
+ocp4_workload_rhacs_olm_guard_catalog_source: redhat-operators
+ocp4_workload_rhacs_olm_guard_check_namespace: rhacs-olm-guard-check
+ocp4_workload_rhacs_olm_guard_check_service_account: edit-check

@@ -1,0 +1,5 @@
+---
+- name: Remove the RHACS cluster-privilege admission policy
+  kubernetes.core.k8s:
+    state: absent
+    definition: "{{ lookup('ansible.builtin.file', role_path + '/files/rhacs-require-cluster-privileges.yaml') | from_yaml_all | list }}"

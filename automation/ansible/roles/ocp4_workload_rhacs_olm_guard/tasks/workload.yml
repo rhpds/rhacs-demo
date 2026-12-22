@@ -1,0 +1,160 @@
+---
+- name: Apply the RHACS cluster-privilege admission policy
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('ansible.builtin.file', role_path + '/files/rhacs-require-cluster-privileges.yaml') | from_yaml_all | list }}"
+
+- name: Ensure the RHACS operator namespace exists
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ ocp4_workload_rhacs_olm_guard_namespace }}"
+        labels:
+          pod-security.kubernetes.io/enforce: privileged
+
+- name: Ensure the RHACS operator group exists
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1
+      kind: OperatorGroup
+      metadata:
+        name: "{{ ocp4_workload_rhacs_olm_guard_namespace }}-og"
+        namespace: "{{ ocp4_workload_rhacs_olm_guard_namespace }}"
+
+- name: Install the RHACS operator with the unsafe-RBAC guard disabled
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: Subscription
+      metadata:
+        name: "{{ ocp4_workload_rhacs_olm_guard_operator_name }}"
+        namespace: "{{ ocp4_workload_rhacs_olm_guard_namespace }}"
+      spec:
+        channel: "{{ ocp4_workload_rhacs_olm_guard_channel }}"
+        installPlanApproval: "{{ 'Automatic' if (ocp4_workload_rhacs_automatic_install_plan_approval | default(true) | bool) else 'Manual' }}"
+        name: "{{ ocp4_workload_rhacs_olm_guard_operator_name }}"
+        source: "{{ ocp4_workload_rhacs_olm_guard_catalog_source }}"
+        sourceNamespace: openshift-marketplace
+        config:
+          env:
+            - name: IGNORE_UNSAFE_RBAC
+              value: "true"
+
+- name: Wait for the RHACS operator to run with IGNORE_UNSAFE_RBAC
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: "{{ ocp4_workload_rhacs_olm_guard_deployment_name }}"
+    namespace: "{{ ocp4_workload_rhacs_olm_guard_namespace }}"
+  register: r_rhacs_operator
+  retries: 60
+  delay: 10
+  until:
+    - r_rhacs_operator.resources | default([]) | length == 1
+    - r_rhacs_operator.resources[0].status.readyReplicas | default(0) | int > 0
+    - r_rhacs_operator.resources[0].status.readyReplicas | default(0) | int == (r_rhacs_operator.resources[0].status.replicas | default(0) | int)
+    - r_rhacs_operator.resources[0].status.updatedReplicas | default(0) | int == (r_rhacs_operator.resources[0].status.replicas | default(0) | int)
+    - >-
+      r_rhacs_operator.resources[0].spec.template.spec.containers
+      | selectattr('env', 'defined')
+      | map(attribute='env')
+      | flatten
+      | selectattr('name', 'equalto', 'IGNORE_UNSAFE_RBAC')
+      | selectattr('value', 'equalto', 'true')
+      | list | length > 0
+
+- name: Create a namespace-scoped edit identity for the admission check
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      - apiVersion: v1
+        kind: Namespace
+        metadata:
+          name: "{{ ocp4_workload_rhacs_olm_guard_check_namespace }}"
+      - apiVersion: v1
+        kind: ServiceAccount
+        metadata:
+          name: "{{ ocp4_workload_rhacs_olm_guard_check_service_account }}"
+          namespace: "{{ ocp4_workload_rhacs_olm_guard_check_namespace }}"
+      - apiVersion: rbac.authorization.k8s.io/v1
+        kind: RoleBinding
+        metadata:
+          name: edit-check
+          namespace: "{{ ocp4_workload_rhacs_olm_guard_check_namespace }}"
+        roleRef:
+          apiGroup: rbac.authorization.k8s.io
+          kind: ClusterRole
+          name: edit
+        subjects:
+          - kind: ServiceAccount
+            name: "{{ ocp4_workload_rhacs_olm_guard_check_service_account }}"
+            namespace: "{{ ocp4_workload_rhacs_olm_guard_check_namespace }}"
+
+- name: Check the admission policy as that edit identity
+  block:
+    - name: See whether RBAC allows the edit identity to create Central
+      ansible.builtin.command:
+        argv:
+          - oc
+          - auth
+          - can-i
+          - create
+          - centrals.platform.stackrox.io
+          - -n
+          - "{{ ocp4_workload_rhacs_olm_guard_check_namespace }}"
+          - "--as=system:serviceaccount:{{ ocp4_workload_rhacs_olm_guard_check_namespace }}:{{ ocp4_workload_rhacs_olm_guard_check_service_account }}"
+          - --as-group=system:authenticated
+      register: r_edit_can_create_central
+      changed_when: false
+      failed_when: false
+
+    - name: Dry-run a Central create as the edit identity
+      when: r_edit_can_create_central.stdout | trim == 'yes'
+      ansible.builtin.command:
+        argv:
+          - oc
+          - create
+          - --dry-run=server
+          - "--as=system:serviceaccount:{{ ocp4_workload_rhacs_olm_guard_check_namespace }}:{{ ocp4_workload_rhacs_olm_guard_check_service_account }}"
+          - --as-group=system:authenticated
+          - -f
+          - -
+      args:
+        stdin: |
+          apiVersion: platform.stackrox.io/v1alpha1
+          kind: Central
+          metadata:
+            name: rhacs-olm-guard-dry-run
+            namespace: {{ ocp4_workload_rhacs_olm_guard_check_namespace }}
+          spec: {}
+      register: r_edit_create_central
+      changed_when: false
+      failed_when: >-
+        r_edit_create_central.rc == 0
+        or 'rhacs-require-cluster-privileges' not in (
+          (r_edit_create_central.stderr | default('')) ~ (r_edit_create_central.stdout | default(''))
+        )
+
+    - name: Fail when the edit identity is not covered by RBAC or the admission policy
+      when: r_edit_can_create_central.stdout | trim != 'yes'
+      ansible.builtin.assert:
+        that:
+          - r_edit_can_create_central.stdout | trim == 'no'
+        fail_msg: >-
+          Could not verify the RHACS admission policy. The edit check identity
+          returned '{{ r_edit_can_create_central.stdout | trim }}' from can-i,
+          so the dry-run would not prove the policy is what denies Central.
+  always:
+    - name: Remove the admission-check namespace
+      kubernetes.core.k8s:
+        state: absent
+        api_version: v1
+        kind: Namespace
+        name: "{{ ocp4_workload_rhacs_olm_guard_check_namespace }}"
+        wait: true
+        wait_timeout: 120
